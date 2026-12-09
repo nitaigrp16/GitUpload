@@ -12,11 +12,11 @@ concurrency:
 
 jobs:
   build-release:
-    name: Build & Sign Release APK
+    name: Build Release APK
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
-      contents: write   # required by softprops/action-gh-release
+      contents: write
 
     steps:
       - name: Checkout
@@ -34,68 +34,63 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
-      - name: Ensure Android SDK platform 36 & build-tools
+      - name: Ensure Android SDK platform 36 & build-tools 36
         run: |
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
           sdkmanager "platforms;android-36" "build-tools;36.0.0" > /dev/null 2>&1 || true
 
-      # ------------------------------------------------------------------
-      # Determine signing mode and write the keystore + a props file that
-      # Gradle will read. This removes ALL ambiguity about env vars.
-      # ------------------------------------------------------------------
-      - name: Prepare signing (secret keystore OR disposable)
+      - name: Materialize env files from secrets (optional)
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          FIREBASE_APPCHECK_DEBUG_TOKEN: ${{ secrets.FIREBASE_APPCHECK_DEBUG_TOKEN }}
+        run: |
+          touch .env
+          echo "FIREBASE_APPCHECK_DEBUG_TOKEN=${FIREBASE_APPCHECK_DEBUG_TOKEN:-}" >> .env
+          if [ -n "${GOOGLE_SERVICES_JSON:-}" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            echo "Wrote app/google-services.json"
+          else
+            echo "::warning::GOOGLE_SERVICES_JSON not set — googleServices plugin will WARN."
+          fi
+
+      # If the user ever adds signing secrets they are auto-used.
+      # If not, we fall back to a fresh disposable keystore written to
+      # keystore.properties so Gradle picks it up — completely optional.
+      - name: Prepare signing (optional)
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           SECRET_ALIAS: ${{ secrets.KEY_ALIAS }}
           SECRET_STORE_PASS: ${{ secrets.STORE_PASSWORD }}
           SECRET_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
         run: |
-          set -e
-          KEYSTORE="$GITHUB_WORKSPACE/my-upload-key.jks"
-
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "==> Using PRODUCTION keystore from secrets"
+          set -euo pipefail
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "==> Using PRODUCTION keystore from KEYSTORE_BASE64 secret"
+            KEYSTORE="$GITHUB_WORKSPACE/my-upload-key.jks"
             echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
-            ALIAS="${SECRET_ALIAS:-upload}"
-            STORE_PASS="$SECRET_STORE_PASS"
-            KEY_PASS="$SECRET_KEY_PASS"
-            if [ -z "$STORE_PASS" ] || [ -z "$KEY_PASS" ]; then
-              echo "ERROR: KEYSTORE_BASE64 is set but STORE_PASSWORD / KEY_PASSWORD secrets are missing."
-              exit 1
-            fi
+            cat > "$GITHUB_WORKSPACE/keystore.properties" <<EOF
+          storeFile=$KEYSTORE
+          storePassword=${SECRET_STORE_PASS:?STORE_PASSWORD secret required}
+          keyAlias=${SECRET_ALIAS:-upload}
+          keyPassword=${SECRET_KEY_PASS:?KEY_PASSWORD secret required}
+          EOF
+            echo "Wrote keystore.properties (custom key)"
           else
-            echo "==> KEYSTORE_BASE64 not set — generating DISPOSABLE keystore (testing only)"
-            keytool -genkeypair -v \
-              -keystore "$KEYSTORE" \
-              -alias upload \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass android -keypass android \
-              -dname "CN=GitUpload CI, OU=Dev, O=GitUpload, L=NA, ST=NA, C=NA"
-            ALIAS="upload"
-            STORE_PASS="android"
-            KEY_PASS="android"
+            echo "==> No KEYSTORE_BASE64 secret — Gradle will fall back to the"
+            echo "    built-in debug keystore. Release APK will still be signed."
+            rm -f "$GITHUB_WORKSPACE/keystore.properties"
           fi
 
-          # Write a local.properties-style signing file Gradle reads
-          cat > "$GITHUB_WORKSPACE/keystore.properties" <<EOF
-          storeFile=$KEYSTORE
-          storePassword=$STORE_PASS
-          keyAlias=$ALIAS
-          keyPassword=$KEY_PASS
-          EOF
-
-          echo "Keystore ready:"
-          ls -la "$KEYSTORE"
-          echo "Signing alias: $ALIAS"
-
-      - name: Build signed release APK
+      - name: Build release APK
         run: ./gradlew assembleRelease --stacktrace
 
       - name: Verify APK is signed
         run: |
+          set -euo pipefail
           APK=$(ls app/build/outputs/apk/release/*.apk | head -n1)
-          echo "Checking: $APK"
-          $ANDROID_HOME/build-tools/36.0.0/apksigner verify --verbose --print-certs "$APK"
+          echo "Verifying: $APK"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$APK"
+          echo "APK is signed and verified ✅"
 
       - name: Determine version label
         id: ver
@@ -109,7 +104,8 @@ jobs:
       - name: Rename APK
         run: |
           mkdir -p release-out
-          cp app/build/outputs/apk/release/*.apk "release-out/GitUpload-${{ steps.ver.outputs.label }}.apk"
+          cp app/build/outputs/apk/release/*.apk \
+             "release-out/GitUpload-${{ steps.ver.outputs.label }}.apk"
           ls -la release-out/
 
       - name: Upload release APK artifact
