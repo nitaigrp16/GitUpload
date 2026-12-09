@@ -1,4 +1,6 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.io.FileInputStream
+import java.util.Properties
 
 plugins {
   alias(libs.plugins.android.application)
@@ -8,6 +10,52 @@ plugins {
   alias(libs.plugins.secrets)
   alias(libs.plugins.google.services)
 }
+
+// ---------------------------------------------------------------------------
+// Signing strategy — NO signing key required.
+//
+// Precedence for release signing:
+//   1. keystore.properties in rootDir  (written by CI if secrets exist)
+//   2. Env vars KEYSTORE_PATH / STORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD
+//   3. AGP's built-in debug keystore   (ALWAYS available, always works)
+//
+// Result: `assembleRelease` always produces a signed APK. If you later add
+// real signing secrets, they automatically take over — no code change needed.
+// ---------------------------------------------------------------------------
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+  if (keystorePropsFile.exists()) {
+    FileInputStream(keystorePropsFile).use { load(it) }
+  }
+}
+
+data class SigningSource(
+  val path: String?,
+  val storePassword: String?,
+  val alias: String?,
+  val keyPassword: String?,
+) { val isUsable get() = path != null && file(path).exists() }
+
+fun resolveSigning(): SigningSource =
+  if (keystorePropsFile.exists()) {
+    SigningSource(
+      path          = keystoreProps.getProperty("storeFile"),
+      storePassword = keystoreProps.getProperty("storePassword"),
+      alias         = keystoreProps.getProperty("keyAlias"),
+      keyPassword   = keystoreProps.getProperty("keyPassword"),
+    )
+  } else {
+    val envPath = System.getenv("KEYSTORE_PATH")
+    SigningSource(
+      path          = envPath,
+      storePassword = System.getenv("STORE_PASSWORD"),
+      alias         = System.getenv("KEY_ALIAS"),
+      keyPassword   = System.getenv("KEY_PASSWORD"),
+    )
+  }
+
+val customSigning = resolveSigning()
+val hasCustomSigning = customSigning.isUsable
 
 android {
   namespace = "com.gitupload"
@@ -19,32 +67,41 @@ android {
     targetSdk = 36
     versionCode = 1
     versionName = "1.0"
-
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
   signingConfigs {
-    create("release") {
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
-      storeFile = file(keystorePath)
-      storePassword = System.getenv("STORE_PASSWORD")
-      keyAlias = "upload"
-      keyPassword = System.getenv("KEY_PASSWORD")
+    if (hasCustomSigning) {
+      create("release") {
+        storeFile     = file(customSigning.path!!)
+        storePassword = customSigning.storePassword
+        keyAlias      = customSigning.alias
+        keyPassword   = customSigning.keyPassword
+      }
     }
-    // Debug builds use the standard auto-generated debug keystore
-    // (~/.android/debug.keystore) via the built-in "debug" signing config,
-    // so the project builds out of the box without any committed keystore.
+    // No "release" signingConfig is created when no key is available.
+    // We fall back to the built-in "debug" one below.
   }
 
   buildTypes {
     release {
       isCrunchPngs = false
       isMinifyEnabled = true
-      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      signingConfig = signingConfigs.getByName("release")
+      proguardFiles(
+        getDefaultProguardFile("proguard-android-optimize.txt"),
+        "proguard-rules.pro"
+      )
+      // KEY LINE: use custom signing if available, otherwise AGP's debug
+      // keystore. Either way the APK is signed → assembleRelease never fails.
+      signingConfig = if (hasCustomSigning) {
+        signingConfigs.getByName("release")
+      } else {
+        signingConfigs.getByName("debug")
+      }
     }
     debug { signingConfig = signingConfigs.getByName("debug") }
   }
+
   compileOptions {
     sourceCompatibility = JavaVersion.VERSION_11
     targetCompatibility = JavaVersion.VERSION_11
@@ -60,8 +117,6 @@ android {
   }
 }
 
-// Configure the Secrets Gradle Plugin to use .env and .env.example files
-// to match the convention used in Web projects.
 secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
@@ -70,17 +125,10 @@ secrets {
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
-// Some unused dependencies are commented out below instead of being removed.
-// This makes it easy to add them back in the future if needed.
 dependencies {
   implementation(platform(libs.androidx.compose.bom))
   implementation(platform(libs.firebase.bom))
-  // implementation(libs.accompanist.permissions)
   implementation(libs.androidx.activity.compose)
-  // implementation(libs.androidx.camera.camera2)
-  // implementation(libs.androidx.camera.core)
-  // implementation(libs.androidx.camera.lifecycle)
-  // implementation(libs.androidx.camera.view)
   implementation(libs.androidx.compose.material.icons.core)
   implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.androidx.compose.material3)
@@ -99,22 +147,15 @@ dependencies {
   implementation(libs.coil.compose)
   implementation(libs.converter.moshi)
   implementation(libs.firebase.ai)
-  // Uncomment to use Firestore:
-  // implementation(libs.firebase.firestore)
-
-  // Firebase Auth for GitHub OAuth & Authentication
   implementation(libs.firebase.auth)
-  // implementation(libs.androidx.credentials)
-  // implementation(libs.androidx.credentials.play.services)
-  // implementation(libs.googleid)
   implementation(libs.firebase.appcheck.recaptcha)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.logging.interceptor)
   implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
-  // implementation(libs.play.services.location)
   implementation(libs.retrofit)
+
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)
@@ -124,13 +165,16 @@ dependencies {
   testImplementation(libs.roborazzi)
   testImplementation(libs.roborazzi.compose)
   testImplementation(libs.roborazzi.junit.rule)
+
   androidTestImplementation(platform(libs.androidx.compose.bom))
   androidTestImplementation(libs.androidx.compose.ui.test.junit4)
   androidTestImplementation(libs.androidx.espresso.core)
   androidTestImplementation(libs.androidx.junit)
   androidTestImplementation(libs.androidx.runner)
+
   debugImplementation(libs.androidx.compose.ui.test.manifest)
   debugImplementation(libs.androidx.compose.ui.tooling)
+
   "ksp"(libs.androidx.room.compiler)
   "ksp"(libs.moshi.kotlin.codegen)
 }
