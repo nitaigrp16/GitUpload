@@ -1,24 +1,5 @@
 name: Release APK
 
-# Builds a signed release APK and (on tag push) publishes a GitHub Release
-# with the APK attached. Can also be triggered manually from the Actions tab.
-#
-# SIGNING
-# -------
-# For production releases you MUST provide a stable upload keystore as
-# repository secrets so every release is signed with the same key:
-#
-#   KEYSTORE_BASE64   base64-encoded .jks keystore
-#                     (run: `base64 -i my-upload-key.jks | tr -d '\n'`)
-#   KEY_ALIAS         key alias inside the keystore (default: upload)
-#   STORE_PASSWORD    keystore password
-#   KEY_PASSWORD      key password
-#
-# If KEYSTORE_BASE64 is NOT set, the workflow generates a fresh disposable
-# keystore on every run so the build still succeeds and produces a signed
-# APK — but that key is NOT stable, so the APK cannot be uploaded to the
-# Play Console and cannot be installed as an update over previous versions.
-# Use the disposable mode only for testing.
 on:
   push:
     tags:
@@ -36,9 +17,6 @@ jobs:
     timeout-minutes: 40
     permissions:
       contents: write   # required by softprops/action-gh-release
-    env:
-      # Exposed at job level so the step `if` conditions can read it.
-      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
 
     steps:
       - name: Checkout
@@ -62,38 +40,62 @@ jobs:
           sdkmanager "platforms;android-36" "build-tools;36.0.0" > /dev/null 2>&1 || true
 
       # ------------------------------------------------------------------
-      # Signing keystore: use the user-provided secret if present,
-      # otherwise generate a disposable one so the build always succeeds.
+      # Determine signing mode and write the keystore + a props file that
+      # Gradle will read. This removes ALL ambiguity about env vars.
       # ------------------------------------------------------------------
-      - name: Decode upload keystore from secrets
-        if: env.KEYSTORE_BASE64 != ''
+      - name: Prepare signing (secret keystore OR disposable)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SECRET_STORE_PASS: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
         run: |
-          echo "Decoding keystore from KEYSTORE_BASE64 secret..."
-          echo "$KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
-          echo "Keystore written:"
-          ls -la my-upload-key.jks
+          set -e
+          KEYSTORE="$GITHUB_WORKSPACE/my-upload-key.jks"
 
-      - name: Generate disposable keystore (no secret provided)
-        if: env.KEYSTORE_BASE64 == ''
-        run: |
-          echo "KEYSTORE_BASE64 secret not set — generating a DISPOSABLE keystore."
-          echo "WARNING: releases built this way are signed with a throwaway key"
-          echo "and cannot update previous installs. Set the secrets for production."
-          keytool -genkeypair -v \
-            -keystore my-upload-key.jks \
-            -alias upload \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass android -keypass android \
-            -dname "CN=GitUpload CI, OU=Dev, O=GitUpload, L=NA, ST=NA, C=NA"
-          ls -la my-upload-key.jks
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "==> Using PRODUCTION keystore from secrets"
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+            ALIAS="${SECRET_ALIAS:-upload}"
+            STORE_PASS="$SECRET_STORE_PASS"
+            KEY_PASS="$SECRET_KEY_PASS"
+            if [ -z "$STORE_PASS" ] || [ -z "$KEY_PASS" ]; then
+              echo "ERROR: KEYSTORE_BASE64 is set but STORE_PASSWORD / KEY_PASSWORD secrets are missing."
+              exit 1
+            fi
+          else
+            echo "==> KEYSTORE_BASE64 not set — generating DISPOSABLE keystore (testing only)"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE" \
+              -alias upload \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android -keypass android \
+              -dname "CN=GitUpload CI, OU=Dev, O=GitUpload, L=NA, ST=NA, C=NA"
+            ALIAS="upload"
+            STORE_PASS="android"
+            KEY_PASS="android"
+          fi
+
+          # Write a local.properties-style signing file Gradle reads
+          cat > "$GITHUB_WORKSPACE/keystore.properties" <<EOF
+          storeFile=$KEYSTORE
+          storePassword=$STORE_PASS
+          keyAlias=$ALIAS
+          keyPassword=$KEY_PASS
+          EOF
+
+          echo "Keystore ready:"
+          ls -la "$KEYSTORE"
+          echo "Signing alias: $ALIAS"
 
       - name: Build signed release APK
-        env:
-          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'upload' }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || 'android' }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'android' }}
         run: ./gradlew assembleRelease --stacktrace
+
+      - name: Verify APK is signed
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -n1)
+          echo "Checking: $APK"
+          $ANDROID_HOME/build-tools/36.0.0/apksigner verify --verbose --print-certs "$APK"
 
       - name: Determine version label
         id: ver
